@@ -3,15 +3,18 @@
 //! The camera logic lives in `freecam_core` (shared with the legacy adapter); this file only
 //! connects it to the game's hooks.
 //!
-//! Limits of the public API, stated so they are not a surprise: there is no hook for raw mouse
-//! movement, so the camera looks where the player looks and the player's body turns with it (the
-//! server sees the head turn; the position does not change). Moving the camera itself is free.
+//! While the camera flies, the player's body is locked: it keeps the look it had when freecam
+//! started. The API has no hook for raw mouse movement, so the mouse still turns the player; each
+//! frame the turn is read off the player's view and added to the camera's own look, and each tick
+//! the player's view is put back (before the tick's move packet), so the server never sees the
+//! body turn. Between two ticks the body may twitch by what the mouse moved in that time.
 
 use mod_api::{
-    CameraPoseEvent, CameraType, ClientDisconnectingEvent, ClientHost, ClientTickPreEvent, Flow, Hooks,
+    CameraPoseEvent, CameraType, CameraTypeCycleEvent, ClientDisconnectingEvent, ClientHost, ClientTickPreEvent, Flow, Hooks,
     InputKeyEvent, KeyAction, KeyMappingPreEvent, KeyRegistration, MouseScrollingEvent, Registrar,
     RegistrationContext, SettingChangedEvent, SettingSpec,
 };
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 mod freecam_core;
@@ -37,8 +40,24 @@ const HOTBAR_MAPPINGS: [&str; 9] = [
     "key.hotbar.6", "key.hotbar.7", "key.hotbar.8", "key.hotbar.9",
 ];
 
+/// The locked body, and the player's view as the camera last saw it.
+#[derive(Default)]
+struct Body {
+    /// The player's yaw and pitch when freecam started, kept while it runs.
+    locked: Option<[f32; 2]>,
+    /// The view the last frame read, so the next one finds only what the mouse added.
+    seen: [f32; 2],
+}
+
+/// An angle difference brought into -180..180 degrees.
+fn wrap(delta: f32) -> f32 {
+    (delta + 180.0).rem_euclid(360.0) - 180.0
+}
+
 #[derive(Default)]
 struct Mod {
+    /// See [`Body`].
+    body: Mutex<Body>,
     /// The toggle was pressed to start; the camera starts at the next frame's pose.
     start_pending: AtomicBool,
     /// The perspective to give back, as 0 first person, 1 third back, 2 third front.
@@ -77,8 +96,14 @@ fn load_settings(host: &dyn ClientHost) {
 }
 
 impl Mod {
+    fn body(&self) -> std::sync::MutexGuard<'_, Body> {
+        // A hook that panicked earlier does not poison later ones.
+        self.body.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     fn leave(&self, host: &mut dyn ClientHost) {
         self.start_pending.store(false, Ordering::Relaxed);
+        self.body().locked = None;
         if fc::with(|f| f.stop()).is_some() {
             host.set_camera_type(view_from(self.view.load(Ordering::Relaxed)));
         }
@@ -134,12 +159,15 @@ impl Hooks for Mod {
         }
         if host.camera_entity().is_none() {
             // No world any more (a disconnect, a death screen that dropped the player).
+            self.body().locked = None;
             fc::with(|f| f.reset());
             return;
         }
-        if host.camera_type() != CameraType::ThirdPersonBack {
-            // Keep the body visible: it vanishes in first person while the camera is away.
-            host.set_camera_type(CameraType::ThirdPersonBack);
+        // Put the body back where it was, before this tick's move packet carries its look.
+        let locked = self.body().locked;
+        if let Some([yaw, pitch]) = locked {
+            let _ = host.set_local_rotation(yaw, pitch);
+            self.body().seen = [yaw, pitch];
         }
         if !playing {
             // A screen is open: the keys are not read, so nothing is still held.
@@ -201,20 +229,43 @@ impl Hooks for Mod {
                 self.view.store(view_index(host.camera_type()), Ordering::Relaxed);
                 // The player's body shows only in a third person view.
                 host.set_camera_type(CameraType::ThirdPersonBack);
+                let mut body = self.body();
+                body.locked = Some([event.yaw, event.pitch]);
+                body.seen = [event.yaw, event.pitch];
             }
         }
-        // The camera looks where the player looks (see the module docs), and flies from its own spot.
+        // What the mouse turned the player's view by since the last frame turns the camera instead.
+        let turn = {
+            let mut body = self.body();
+            body.locked.map(|_| {
+                let turn = [wrap(event.yaw - body.seen[0]), event.pitch - body.seen[1]];
+                body.seen = [event.yaw, event.pitch];
+                turn
+            })
+        };
         let Some(pose) = fc::with(|f| {
-            f.set_look(event.yaw, event.pitch);
+            if let (Some(turn), Some(look)) = (turn, f.view(0.0)) {
+                f.set_look(look.yaw + turn[0], look.pitch + turn[1]);
+            }
             f.view(event.partial)
         }) else {
             return;
         };
         *event.position = pose.at;
+        event.yaw = pose.yaw;
+        event.pitch = pose.pitch;
+    }
+
+    fn camera_type_cycle(&self, _host: &mut dyn ClientHost, event: &mut CameraTypeCycleEvent<'_>) {
+        // F5 while flying would bring the body into first person; keep the view the camera needs.
+        if fc::with(|f| f.active()) {
+            *event.next = CameraType::ThirdPersonBack;
+        }
     }
 
     fn client_disconnecting(&self, _host: &dyn ClientHost, _event: &mut ClientDisconnectingEvent) {
         self.start_pending.store(false, Ordering::Relaxed);
+        self.body().locked = None;
         fc::with(|f| f.reset());
     }
 }

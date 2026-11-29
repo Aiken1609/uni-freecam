@@ -1,8 +1,12 @@
 id = "uni_freecam"
 name = "Universal Freecam"
-version = "0.1.0"
+version = "0.1.1"
 description = "Detach the camera and fly it anywhere while your player stays where it is."
 authors = ["aiken"]
 api = "0.2"
 side = "client"
 capabilities = ["registries"]
+
+[wasm]
+sha512 = "7739a50c919c6185203dc5974c04992cf8f2208a909d3ce7270d1908e20f561a0ae6009b311508db0063df9b4d99881d8075d362d2093ef6dc6fa2ba62b373e5"
+toolchain = "1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67"
